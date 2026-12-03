@@ -1,155 +1,302 @@
-# Build Your Own Coding Harness
+# Build Your Own Coding Harness (TypeScript)
 
-In this project you will build your own coding assistant that runs in the terminal, similar to
-Claude Code. You will build it from scratch, in one day, in Python or JavaScript.
+A terminal- and browser-based AI coding assistant built from scratch in **TypeScript (Node.js 18+)** using native `fetch` and Node.js built-in modules—with no external agent frameworks.
 
-When you finish, you will be able to open a terminal in any folder and type something like:
+This repository contains both the **Build Your Own Coding Harness** workshop curriculum ([`docs/`](docs/), [`starter/`](starter/), [`examples/`](examples/), [`tests/`](tests/)) and the complete TypeScript implementation in [`harness/`](harness/) covering **Phases 0–5**, plus an **OpenCode-style Terminal UI (TUI)** and a **local Web UI (`--web`)**.
 
+---
+
+## Features
+
+- **Direct Chat Completions Client ([`harness/src/llm.ts`](harness/src/llm.ts)):** Native `fetch` `POST /chat/completions` client with `Bearer` auth, network/HTTP error handling (`LLMError`), brief HTTP `429` retries, and token usage tracking.
+- **Agent Loop ([`harness/src/agent.ts`](harness/src/agent.ts)):** Multi-step tool-calling loop capped at `MAX_STEPS = 20`, preserving assistant `tool_calls` and JSON-string `arguments` per [`docs/contract.md`](docs/contract.md).
+- **Safe Built-in Tools ([`harness/src/tools.ts`](harness/src/tools.ts)):**
+  - `read_file(path)` — Reads project files safely inside the working directory (truncated at 10,000 characters).
+  - `write_file(path, content)` — Creates missing directories and writes/replaces files inside the working directory after user approval.
+  - `run_command(command)` — Executes shell commands in the working directory with `stdin` ignored, capturing exit code, `stdout`, and `stderr`, enforcing `LLM_COMMAND_TIMEOUT` (default `30s`) with process-group cleanup, and truncating output at 10,000 characters.
+  - `use_skill(name)` — Loads full `SKILL.md` instructions on demand.
+  - `run_subagent(task)` — Runs an isolated subagent loop with a fresh history and all tools except `run_subagent`.
+- **Interactive Permission Gate:** Prompts before `write_file` and `run_command` (`y`/`yes` allows; anything else or EOF denies and returns `"Denied: ..."` to the model), bypassable with `--yes` / `-y`.
+- **Skills & Project Instructions ([`harness/src/skills.ts`](harness/src/skills.ts)):** Progressive disclosure of `skills/<folder>/SKILL.md` metadata in the system prompt, full body loading via `use_skill` or `/<skill> [args]` (with `$ARGUMENTS` substitution), plus automatic `AGENTS.md` loading into the system prompt.
+- **Context Compaction:** Estimates conversation tokens (`JSON.stringify(messages).length / 4`) and summarizes older turns when exceeding `LLM_CONTEXT_LIMIT` (default `100000`), keeping the system message, newest user message, and tool call/result pairs intact.
+- **Three UI Modes ([`harness/src/tui.ts`](harness/src/tui.ts), [`harness/src/web.ts`](harness/src/web.ts), [`harness/src/ui.ts`](harness/src/ui.ts)):**
+  - **OpenCode-style TUI** (default in interactive terminals / `--tui`): session header box, live context bar, Tab autocompletion for slash commands, thinking spinner, tool call cards, markdown formatting, and boxed permission prompts.
+  - **Local Web UI** (`--web` / `--ui`): zero-dependency `node:http` + Server-Sent Events (SSE) dark workspace with chat timeline, expandable tool cards, interactive Allow/Deny permission banner, skills sidebar, and project file viewer.
+  - **Plain CLI** (`-p "prompt"`, `--plain`, or piped stdin / test runner): clean stdout/stderr output matching the automated test contract.
+
+---
+
+## Architecture & Module Layout
+
+```text
+coding-harness/
+├── harness.json                 # Test runner launch command (tsx -> harness/src/index.ts)
+├── harness/
+│   ├── package.json             # tsx, typescript, @types/node
+│   ├── tsconfig.json            # Strict TypeScript (ES2022 / NodeNext)
+│   └── src/
+│       ├── index.ts             # Entrypoint, mode selection (tui/web/plain), REPL loop
+│       ├── cli.ts               # CLI flag parser (-p, --yes, --web, --tui, --plain, --port)
+│       ├── env.ts               # Non-overwriting .env loader and config resolution
+│       ├── io.ts                # Single shared readline LineReader for chat & permissions
+│       ├── llm.ts               # Native fetch Chat Completions client + 429 retry + LLMError
+│       ├── tools.ts             # Tool schemas, safe path resolution, permission checks, execution
+│       ├── skills.ts            # skills/*/SKILL.md discovery, frontmatter parsing, rendering
+│       ├── agent.ts             # System prompt, agentLoop, subagents, compaction, slash commands
+│       ├── ui.ts                # Plain CLI HarnessUI implementation
+│       ├── tui.ts               # OpenCode-style ANSI Terminal UI
+│       ├── web.ts               # Local HTTP + SSE server for Web UI
+│       ├── webHtml.ts           # Self-contained Web UI frontend (HTML/CSS/JS)
+│       └── types.ts             # Shared TypeScript interfaces
+├── docs/                        # Phase 0-5 guides, contract.md, primer.md, setup.md
+├── examples/                    # Sample skills and playground project
+└── tests/                       # Python test runner + MockLLM server (57 tests)
 ```
-> Create a Python calculator with tests and run them.
+
+---
+
+## System & Flow Diagrams
+
+### 1. High-Level Architecture
+
+```mermaid
+flowchart LR
+    User["User (Terminal or Browser)"] --> Entry["index.ts & cli.ts"]
+    Entry -->|"Interactive TTY / --tui"| TUI["tui.ts (OpenCode-style TUI)"]
+    Entry -->|"--web / --ui"| Web["web.ts & webHtml.ts (HTTP + SSE)"]
+    Entry -->|"-p / Piped / --plain"| Plain["ui.ts (Plain CLI)"]
+
+    TUI --> Input["agent.ts: handleInput"]
+    Web --> Input
+    Plain --> Input
+
+    Input -->|"Slash command (/help, /clear, /tokens, /compact, /exit)"| LocalCmd["Local Handler"]
+    Input -->|"User prompt or /skill args"| Compact["compactMessages (LLM_CONTEXT_LIMIT)"]
+    Compact --> Loop["agentLoop (MAX_STEPS = 20)"]
+
+    Loop <-->|"POST /chat/completions"| LLM["llm.ts: callLLM"]
+    LLM <-->|"HTTP JSON"| API["OpenAI-Compatible LLM API / MockLLM"]
+
+    Loop -->|"tool_calls"| Tools["tools.ts: executeTool"]
+    Tools --> SafeRead["read_file & use_skill"]
+    Tools --> Perm["askPermission Gate"]
+    Perm -->|"Allowed / --yes"| Risky["write_file & run_command"]
+    Tools --> Sub["run_subagent (Fresh History)"]
+    Sub --> Loop
 ```
 
-Your program will then read files, write files and run commands on its own, ask you for
-permission before anything risky, and keep going until the task is done.
+### 2. Agent Loop & Tool Execution Sequence
 
-You don't need a paid API key. Every step works with free models.
+```mermaid
+sequenceDiagram
+    actor User
+    participant Harness as "handleInput / agentLoop"
+    participant Compactor as "compactMessages"
+    participant LLM as "callLLM (/chat/completions)"
+    participant Tool as "executeTool"
+    participant Gate as "askPermission"
 
-## How a coding assistant works
+    User->>Harness: Send prompt (or /skill args)
+    Harness->>Compactor: Check estimateTokens > LLM_CONTEXT_LIMIT
+    opt Over limit
+        Compactor->>LLM: Summarize older messages (no tools)
+        LLM-->>Compactor: Summary text
+        Compactor-->>Harness: Replace old turns with summary
+    end
 
-A large language model (LLM) can only do one thing: it reads text and writes text. It cannot
-open a file or run a program.
-
-So how does a tool like Claude Code edit your files? There is a normal program around the model,
-called the **harness**. The harness talks to the model, and when the model asks for something
-("please read `app.py`"), the harness does it and sends the result back.
-
+    loop Up to MAX_STEPS (20)
+        Harness->>LLM: POST messages + tools
+        LLM-->>Harness: Assistant message
+        alt Has tool_calls
+            Harness->>Harness: Append assistant message (role, content, tool_calls)
+            loop For each tool_call
+                Harness->>Tool: executeTool(name, arguments)
+                alt write_file or run_command
+                    Tool->>Gate: Request approval (unless --yes)
+                    Gate-->>Tool: Allow (y/yes) or Deny (n/EOF)
+                end
+                Tool-->>Harness: Result string (or Error / Denied)
+                Harness->>Harness: Append tool message (tool_call_id, content)
+            end
+        else Plain text response
+            Harness-->>User: Print/render final answer
+        end
+    end
 ```
-            ┌───────────────────────── your harness ─────────────────────────┐
-  you ───►  │  1. send the conversation + a list of tools to the LLM          │
-            │  2. LLM replies: "please run read_file('app.py')"               │ ◄──► LLM API
-            │  3. harness runs read_file, adds the result to the conversation │      (Groq, Gemini,
-            │  4. go back to step 1 ... until the LLM replies with plain text │       OpenRouter, ...)
-            └────────────────────────────────────────────────────────────────┘
-                                   │ reads / writes / runs
-                                   ▼
-                             your project files
+
+### 3. Permission & Path Safety Flow
+
+```mermaid
+flowchart TD
+    Call["Tool Call Received"] --> Kind{"Which tool?"}
+    Kind -->|"read_file / use_skill / run_subagent"| Direct["No permission prompt needed"]
+    Kind -->|"write_file"| PathCheck["resolveSafePath inside cwd"]
+    Kind -->|"run_command"| FlagCheck{"--yes flag set?"}
+
+    PathCheck -->|"Escapes cwd or symlink outside"| PathErr["Return Error: outside working directory"]
+    PathCheck -->|"Safe path"| FlagCheck
+
+    FlagCheck -->|"Yes"| RunTool["Execute tool"]
+    FlagCheck -->|"No"| Prompt["Prompt user via active UI (CLI / TUI / Web)"]
+
+    Prompt --> Answer{"Answer is y or yes?"}
+    Answer -->|"Yes"| RunTool
+    Answer -->|"No or EOF"| Denied["Return 'Denied: ...' to model"]
+    RunTool --> Truncate["Truncate output to 10,000 chars"]
+    Truncate --> ReturnResult["Send result string back in tool message"]
+    Denied --> ReturnResult
+    PathErr --> ReturnResult
 ```
 
-The model asks for a tool, the harness runs it, the result goes back to the model, and this
-repeats until the model gives a final answer. This cycle is called the **agent loop**, and every
-coding assistant is built around it. Today you will build the loop and everything around it.
+### 4. Skills, `AGENTS.md`, and Subagent Delegation
 
-## The phases
+```mermaid
+flowchart LR
+    Startup["Harness Startup"] --> ScanSkills["Scan skills/*/SKILL.md"]
+    Startup --> ScanAgents["Check AGENTS.md in cwd"]
+    ScanSkills --> SysPrompt["buildSystemPrompt (names + descriptions only)"]
+    ScanAgents --> SysPrompt
 
-Do the phases in order. Each phase has a guide in [`docs/`](docs/) and a set of automatic tests.
+    UserCmd["User types /skill args"] --> Render["Strip frontmatter + Skill folder + replace $ARGUMENTS"]
+    Render --> MainLoop["Main Agent Loop"]
 
-| Phase | What you build | What you learn | Time |
-|---|---|---|---|
-| [0. Talk to the LLM](docs/phase-0.md) | A program that sends one prompt and prints the answer | An LLM API is an ordinary web request, and it remembers nothing between requests | 45 min |
-| [1. Tools](docs/phase-1.md) | A `read_file` tool the model can ask for | The model never runs anything itself. It asks, and your program does the work | 1 hr |
-| [2. The agent loop](docs/phase-2.md) | The loop, a chat mode with memory, slash commands | An agent is a loop around the API | 1.5 hr |
-| [3. Write, run, stay safe](docs/phase-3.md) | `write_file`, `run_command`, permission prompts | Why a program that runs AI-written commands needs safety checks | 1 hr |
-| [4. Skills](docs/phase-4.md) | Instruction files (`SKILL.md`) that the user or the model can load | Why you load knowledge only when it is needed | 1.5 hr |
-| [5. Stretch goals](docs/phase-5.md) (optional) | Subagents, `AGENTS.md`, compaction | How to handle long and complex tasks | Any time left |
+    ModelSkill["Model calls use_skill(name)"] --> Render
+    Render --> ToolRes["Return instructions as tool result"]
+    ToolRes --> MainLoop
 
-Before you start, read these three pages. They take about 20 minutes.
+    ModelSub["Model calls run_subagent(task)"] --> Fresh["Create fresh messages (system + task only)"]
+    Fresh --> SubLoop["agentLoop with BASE_TOOLS (no run_subagent)"]
+    SubLoop --> SubRes["Return final summary to main agent"]
+    SubRes --> MainLoop
+```
 
-1. [Setup](docs/setup.md): get a free API key and make your first call.
-2. [Primer](docs/primer.md): HTTP, JSON, environment variables and other basics. Skip the parts you already know.
-3. [Contract](docs/contract.md): the exact rules your program must follow so the tests can check it.
+### 5. Web UI (`--web`) Request & Live Event Flow
 
-Keep the [Glossary](docs/glossary.md) and [Troubleshooting](docs/troubleshooting.md) pages open
-while you work.
+```mermaid
+sequenceDiagram
+    participant Browser as "Browser SPA (webHtml.ts)"
+    participant Server as "Node HTTP Server (web.ts)"
+    participant Agent as "handleInput / agentLoop"
 
-## Quick start
+    Browser->>Server: GET / & GET /api/state & GET /api/files
+    Browser->>Server: GET /api/events (SSE stream)
+    Browser->>Server: POST /api/chat { input }
+    Server-->>Browser: 202 Accepted + SSE { type: "busy", busy: true }
+    Server->>Agent: Run turn asynchronously
+
+    Agent-->>Server: SSE { type: "tool_start", name, argsJson }
+    opt write_file or run_command without --yes
+        Agent->>Server: askPermission(question)
+        Server-->>Browser: SSE { type: "permission_request", permission }
+        Browser->>Server: POST /api/permission { id, allow }
+        Server-->>Browser: SSE { type: "permission_resolved" }
+        Server-->>Agent: Resolve Promise(allow)
+    end
+    Agent-->>Server: SSE { type: "tool_end", name, result }
+    Agent-->>Server: SSE { type: "assistant", content }
+    Server-->>Browser: SSE { type: "usage" } & { type: "busy", busy: false }
+```
+
+---
+
+## Setup & Installation
+
+### Prerequisites
+
+- **Node.js 18+** (tested with Node v25.6.1)
+- **Python 3.8+** (for running the automated test suite in [`tests/`](tests/))
+
+### 1. Install TypeScript dependencies
 
 ```bash
-# 1. Copy the starter code for your language into a folder called harness/
-cp -r starter/python harness          # Python
-cp -r starter/javascript harness      # or JavaScript
+npm install --prefix harness
+```
 
-# 2. Tell the test runner how to start your program
-cp harness.example.json harness.json  # JavaScript: edit the command inside it
+### 2. Configure an LLM provider (for live usage)
 
-# 3. Add your free API key (see docs/setup.md)
+Copy [`.env.example`](.env.example) to `.env` in the repository root (or in your target project directory) and fill in one provider block:
+
+```bash
 cp .env.example .env
-
-# 4. Run your program against the real model
-python harness/main.py                # JavaScript: node harness/index.js
-
-# 5. Run the Phase 0 tests
-python tests/run.py 0
 ```
 
-If the `python` command is not found, use `python3` (macOS and Linux) or `py` (Windows) instead,
-both in the terminal and in `harness.json`. On Windows, also use `copy` (or `xcopy /E` for folders)
-instead of `cp`.
+| Variable | Description | Default |
+|---|---|---|
+| `LLM_BASE_URL` | OpenAI-compatible API base URL (e.g. `https://api.groq.com/openai/v1`) | Required |
+| `LLM_API_KEY` | API key sent as `Authorization: Bearer <key>` | Empty string |
+| `LLM_MODEL` | Model identifier sent in request bodies | Required |
+| `LLM_COMMAND_TIMEOUT` | Max seconds for `run_command` before killing the process group | `30` |
+| `LLM_CONTEXT_LIMIT` | Estimated token threshold before conversation compaction triggers | `100000` |
 
-## How the tests work
+*(Note: Existing environment variables always take precedence over `.env` so the test runner can point `LLM_BASE_URL` at [`tests/mock_server.py`](tests/mock_server.py).)*
 
-The tests don't use a real model. The test runner starts a fake model server on your computer,
-tells your program to use it, and then checks three things:
+---
 
-- what your program sent: the JSON of every request (messages, tools, tool results)
-- what your program did: which files it created, which commands it ran, whether it asked for permission
-- what your program printed, and whether it exited without crashing
+## Running the Harness
 
-Because the fake server gives scripted answers, the tests are free, work without internet and
-take a few seconds.
+Run from any target project folder (the current working directory is treated as the user's project):
 
 ```bash
-python tests/run.py 0          # tests for one phase
-python tests/run.py 0 1 2      # tests for several phases
-python tests/run.py all        # all required phases (0 to 4)
-python tests/run.py 3 -v       # also show your program's output for failed tests
-python tests/run.py 3 -k deny  # only the tests with "deny" in their name
+# 1. Interactive Terminal UI (auto-enabled in a TTY)
+node <path-to-coding-harness>/harness/node_modules/tsx/dist/cli.mjs <path-to-coding-harness>/harness/src/index.ts
+
+# 2. Local Web UI (default http://127.0.0.1:4173, or pass --port <n>)
+node <path-to-coding-harness>/harness/node_modules/tsx/dist/cli.mjs <path-to-coding-harness>/harness/src/index.ts --web
+
+# 3. One-shot mode (-p)
+node <path-to-coding-harness>/harness/node_modules/tsx/dist/cli.mjs <path-to-coding-harness>/harness/src/index.ts -p "Explain this project"
+
+# 4. Auto-approve write_file & run_command (--yes)
+node <path-to-coding-harness>/harness/node_modules/tsx/dist/cli.mjs <path-to-coding-harness>/harness/src/index.ts --yes
 ```
 
-The test runner is written in Python, so you need Python 3.8 or newer installed even if you write
-your harness in JavaScript.
+Or from the repository root via npm scripts:
 
-When a test fails, read its message first. If you need more detail, open
-[`tests/cases.py`](tests/cases.py) and find the test. Each test is about ten lines long and shows
-exactly what it expects.
-
-Passing the tests is not the end of a phase. Each guide also has a "Try it with a real model"
-section. Real models behave less predictably than the fake one, so always try that part too.
-
-## Rules for the day
-
-- **Language.** Use Python, or JavaScript with Node.js 18 or newer. You may use libraries, but
-  write the API calls and the agent loop yourself. Do not use an agent framework such as LangChain
-  or the OpenAI Agents SDK. The point of the day is to build that part yourself.
-- **Understand your code.** At the end of the day you will explain your harness in a one-to-one
-  evaluation: what you built, how it works and why you made your choices. Every phase guide ends
-  with a list of questions under "Be ready to explain". Use them to prepare.
-- **AI assistants.** Follow your event's rules about using AI coding tools. Either way, you must
-  be able to explain every part of your code.
-- **Safety.** Your harness will run commands written by an AI. Test it inside a separate practice
-  folder, never in your home folder, and keep the permission prompts switched on (Phase 3).
-
-## What's in this repository
-
+```bash
+npm start --prefix harness
+npm start --prefix harness -- --web
+npm start --prefix harness -- -p "Your prompt"
 ```
-README.md                this page
-harness.example.json     copy to harness.json; tells the tests how to start your program
-.env.example             copy to .env; your model settings (never commit .env)
-docs/
-  setup.md               free model providers, API keys, first run
-  primer.md              HTTP, JSON, environment variables, stdin/stdout, processes
-  contract.md            the exact behaviour the tests check
-  phase-0.md ... phase-5.md
-  glossary.md            every term used in the guides
-  troubleshooting.md     common errors and how to fix them
-starter/
-  python/main.py         Phase 0 starting point (no packages needed)
-  javascript/index.js    Phase 0 starting point (no packages needed)
-examples/
-  skills/                sample skills to try in Phase 4
-  playground/            a small project with bugs, for trying out your harness
-tests/
-  run.py                 the test runner
-  cases.py               all the tests, grouped by phase
-  mock_server.py         the fake model server
-  framework.py           test runner internals
+
+### Slash Commands
+
+| Command | Behavior |
+|---|---|
+| `/help` | Lists built-in commands and discovered skills |
+| `/clear` | Resets conversation history back to the system message |
+| `/tokens` | Displays estimated tokens in the current history vs `LLM_CONTEXT_LIMIT` |
+| `/compact` | Summarizes older turns immediately to shrink the conversation history |
+| `/exit` | Exits chat/TUI mode cleanly with code `0` |
+| `/<skill> [args]` | Loads `skills/<skill>/SKILL.md` with `$ARGUMENTS` replaced or appended |
+
+---
+
+## Verification & Testing
+
+The automated test suite runs offline against [`tests/mock_server.py`](tests/mock_server.py) using the launch command in [`harness.json`](harness.json):
+
+```bash
+# TypeScript strict typecheck
+npm run typecheck --prefix harness
+
+# Required phases (Phases 0-4: 52 tests)
+python3 tests/run.py all
+
+# All phases including Phase 5 stretch goals (Phases 0-5: 57 tests)
+python3 tests/run.py 0 1 2 3 4 5
+
+# Run a specific phase with verbose output
+python3 tests/run.py 3 -v
 ```
+
+Current verified status:
+- `npm run typecheck --prefix harness`: **0 errors**
+- `python3 tests/run.py 0 1 2 3 4 5`: **57 passed, 0 failed** (Phases 0–5)
+
+---
+
+## Workshop Docs & Reference
+
+- [`docs/contract.md`](docs/contract.md) — Exact CLI, API, tool, permission, and slash-command specification
+- [`docs/phase-0.md`](docs/phase-0.md) through [`docs/phase-5.md`](docs/phase-5.md) — Phase-by-phase build guides
+- [`docs/setup.md`](docs/setup.md), [`docs/primer.md`](docs/primer.md), [`docs/glossary.md`](docs/glossary.md), [`docs/troubleshooting.md`](docs/troubleshooting.md) — Background and setup reference

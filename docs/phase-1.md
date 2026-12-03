@@ -19,8 +19,7 @@ it and gives it the contents.
 ## What you will learn
 
 - **Tool calling** (also called function calling): how a model asks your program to do something
-- How to describe a tool so the model knows how to use it
-- The exact messages for a tool call and its result
+- How to describe a tool so the model knows how to use it The exact messages for a tool call and its result
 - The most important idea of this phase: the model only asks. Your program does the work.
 
 ---
